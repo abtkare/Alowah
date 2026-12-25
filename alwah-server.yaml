@@ -1,0 +1,141 @@
+# «ألواح» كاملة على خادمك (الجلسة 84): المنصة وقاعدة بياناتها والنسخ الاحتياطي — للتشغيل من مدير الحاويات بهذا الرابط:
+#   https://raw.githubusercontent.com/abtkare/Alowah/main/alwah-server.yaml
+# يبني نفسه من أحدث ملف مضغوط في المستودع (من الإصدار 84 فما فوق)، وكل «تحديث» يلتقط الأحدث، والبيانات تبقى كما هي.
+# لا يمس أي مشروع آخر على الخادم. القاعدة غير مكشوفة للإنترنت، وكلمات مرورها تُولَّد على الخادم ولا تظهر في أي ملف.
+# العنوان الآمن: خدمة https تعمل مرة واحدة ثم تتوقف؛ تضيف إلى خادم الويب الموجود ملفاً واحداً باسم alwah-platform.conf
+# وتطلب له شهادة أمان مجانية (الطريقة نفسها المستعملة لخدمة التوقيع). إن فشل فحص الإعداد تحذف ملفها فلا يتأثر أي موقع آخر.
+# متغيرات اختيارية:
+#   ALWAH_PORT    المنفذ الداخلي على الخادم (8484) — غير مكشوف للإنترنت
+#   ALWAH_DOMAIN  النطاق (المؤقت الآن، ويُستبدل بالنطاق الجديد حين يُحجز)
+name: alwah-server
+
+services:
+  db:
+    image: postgres:17-bookworm
+    restart: unless-stopped
+    entrypoint:
+      - bash
+      - -c
+      - |
+        set -e
+        if [ ! -s /run/dbsecret/root ]; then head -c 36 /dev/urandom | base64 | tr -d '\n/+=' > /run/dbsecret/.r; mv /run/dbsecret/.r /run/dbsecret/root; fi
+        chmod 755 /run/dbsecret; chmod 444 /run/dbsecret/root
+        exec docker-entrypoint.sh postgres -c max_connections=60 -c shared_buffers=192MB -c log_min_duration_statement=3000
+    environment:
+      POSTGRES_USER: alwah_root
+      POSTGRES_DB: alwah
+      POSTGRES_PASSWORD_FILE: /run/dbsecret/root
+      POSTGRES_INITDB_ARGS: "--encoding=UTF8 --locale=C.UTF-8"
+    volumes:
+      - alwah-db:/var/lib/postgresql/data
+      - alwah-dbsecret:/run/dbsecret
+    healthcheck:
+      test: ["CMD", "pg_isready", "-h", "127.0.0.1", "-U", "alwah_root", "-d", "alwah"]
+      interval: 5s
+      timeout: 5s
+      retries: 40
+      start_period: 60s
+    shm_size: 128m
+    stop_grace_period: 60s
+    mem_limit: 1g
+    logging: &log
+      driver: json-file
+      options: { max-size: "10m", max-file: "3" }
+
+  app:
+    build: &build
+      context: .
+      target: app
+      dockerfile_inline: |
+        FROM python:3.12-slim AS src
+        # قائمة ملفات المستودع تتغير مع كل رفع، فيُعاد البناء بأحدث نسخة
+        ADD https://api.github.com/repos/abtkare/Alowah/contents/ /tmp/list.json
+        RUN python -c "import json,re,urllib.request as u; L=[(int(m[1]),f['download_url']) for f in json.load(open('/tmp/list.json')) for m in [re.fullmatch(r'alwah-platform-zz-session(\d+)\.zip',f['name'])] if m]; n,url=max(L); assert n>=84, 'ارفع ملف الجلسة 84 إلى المستودع أولاً'; print('session',n); u.urlretrieve(url,'/tmp/src.zip')" \
+         && python -m zipfile -e /tmp/src.zip /srv && test -f /srv/alwah-platform/selfhost/runtime.js && chmod -R a+rX /srv
+
+        FROM postgres:17-bookworm AS backup
+        COPY --from=src /srv/alwah-platform/selfhost/backup.sh /usr/local/bin/alwah-backup.sh
+        ENTRYPOINT ["bash", "/usr/local/bin/alwah-backup.sh"]
+
+        FROM python:3.12-slim AS https
+        COPY --from=src /srv/alwah-platform/selfhost/https.sh /https.sh
+        CMD ["bash", "-c", "exec nsenter -t 1 -m -u -i -n -p -- bash -s < /https.sh"]
+
+        FROM node:22-bookworm-slim AS app
+        ENV NODE_ENV=production
+        COPY --from=src /srv/alwah-platform /srv/alwah-platform
+        RUN mkdir -p /data /backups && chown node:node /data /backups
+        WORKDIR /srv/alwah-platform
+        USER node
+        EXPOSE 3000
+        CMD ["node", "server.js"]
+    pull_policy: build
+    init: true
+    restart: unless-stopped
+    depends_on:
+      db: { condition: service_healthy }
+    ports: ["127.0.0.1:${ALWAH_PORT:-8484}:3000"]
+    environment:
+      SELF_HOST: "1"
+      PORT: "3000"
+      DB_HOST: db
+      DB_ROOT_PASSWORD_FILE: /run/dbsecret/root
+      PUBLIC_URL: https://${ALWAH_DOMAIN:-alwah.72-61-18-234.sslip.io}
+      TRUST_PROXY: "1"
+      # خدمة قراءة البطاقة تعمل على الخادم نفسه: يُوجَّه اسمها إلى الخادم مباشرة فلا يخرج الطلب إلى الإنترنت
+      OCR_UPSTREAM: ${OCR_UPSTREAM:-https://ocr.72-61-18-234.sslip.io}
+      OCR_API_KEY: ${OCR_API_KEY:-}
+    extra_hosts: ["ocr.72-61-18-234.sslip.io:host-gateway"]
+    volumes:
+      - alwah-data:/data
+      - alwah-backups:/backups
+      - alwah-dbsecret:/run/dbsecret:ro
+    healthcheck:
+      test: ["CMD", "node", "-e", "fetch('http://127.0.0.1:3000/healthz').then(r=>process.exit(r.ok?0:1),()=>process.exit(1))"]
+      interval: 20s
+      timeout: 5s
+      retries: 5
+      start_period: 90s
+    mem_limit: 768m
+    logging: *log
+
+  backup:
+    build:
+      <<: *build
+      target: backup
+    pull_policy: build
+    init: true
+    restart: unless-stopped
+    depends_on:
+      db: { condition: service_healthy }
+    environment:
+      DB_HOST: db
+      DB_ROOT_PASSWORD_FILE: /run/dbsecret/root
+    volumes:
+      - alwah-data:/data:ro
+      - alwah-backups:/backups
+      - alwah-dbsecret:/run/dbsecret:ro
+    mem_limit: 256m
+    logging: *log
+
+  https:
+    build:
+      <<: *build
+      target: https
+    pull_policy: build
+    restart: "no"
+    privileged: true
+    pid: host
+    depends_on:
+      app: { condition: service_healthy }
+    environment:
+      ALWAH_DOMAIN: ${ALWAH_DOMAIN:-alwah.72-61-18-234.sslip.io}
+      ALWAH_PORT: ${ALWAH_PORT:-8484}
+      ACME_EMAIL: ${ACME_EMAIL:-abtkare87@gmail.com}
+    logging: *log
+
+volumes:
+  alwah-db:
+  alwah-dbsecret:
+  alwah-data:
+  alwah-backups:
